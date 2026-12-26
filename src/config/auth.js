@@ -4,16 +4,27 @@ import { env } from "./env.js";
 
 export function createAuth(db) {
   const isProd = env.NODE_ENV === "production";
-  const origins = [env.CLIENT_URL, "http://localhost:3000"].filter(Boolean);
+  const origins = [
+    ...new Set([
+      ...env.CLIENT_URL.split(",").map((u) => u.trim().replace(/\/+$/, "")).filter(Boolean),
+      "http://localhost:3000",
+    ]),
+  ];
 
   return betterAuth({
     database: mongodbAdapter(db),
     secret: env.BETTER_AUTH_SECRET,
-    baseURL: env.BETTER_AUTH_URL,
+    baseURL: env.BETTER_AUTH_URL.replace(/\/+$/, ""),
     trustedOrigins: origins,
     emailAndPassword: {
       enabled: true,
       requireEmailVerification: false, // Disabled per assignment guideline
+    },
+    account: {
+      accountLinking: {
+        enabled: true,
+        trustedProviders: ["google"],
+      },
     },
     socialProviders:
       env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET
