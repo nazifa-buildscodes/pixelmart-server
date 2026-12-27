@@ -51,12 +51,13 @@ export function createUserRoutes({ verifyToken, verifySeller, verifyAdmin }) {
     }
   });
 
-  // Update Own Profile (role, status & isVerifiedSeller strictly locked)
+  // Update Own Profile (initial buyer/seller role locked on first setup; post-creation changes blocked)
   router.patch("/me", verifyToken, async (req, res, next) => {
     try {
       const db = getDB();
-      const { name, image, phone, bio, storeName, storeDescription, portfolioUrl, storeLogo } = req.body;
+      const { name, image, phone, bio, role, storeName, storeDescription, portfolioUrl, storeLogo } = req.body;
       const { col, query } = await findUserCollection(db, req.user.id);
+      const existing = await db.collection(col).findOne(query);
 
       const updateFields = { updatedAt: new Date() };
       if (name !== undefined && String(name).trim()) updateFields.name = String(name).trim();
@@ -64,7 +65,20 @@ export function createUserRoutes({ verifyToken, verifySeller, verifyAdmin }) {
       if (phone !== undefined) updateFields.phone = String(phone).trim();
       if (bio !== undefined) updateFields.bio = String(bio).trim();
 
-      if (req.user.role === "seller") {
+      // Lock initial role once (only buyer or seller; never admin)
+      const isAlreadyLocked = Boolean(existing?.roleLocked);
+      if (!isAlreadyLocked) {
+        const chosenRole = ["buyer", "seller"].includes(role)
+          ? role
+          : ["buyer", "seller"].includes(existing?.role)
+            ? existing.role
+            : "buyer";
+        updateFields.role = chosenRole;
+        updateFields.roleLocked = true;
+      }
+
+      const effectiveRole = updateFields.role || existing?.role || req.user.role;
+      if (effectiveRole === "seller") {
         if (storeName !== undefined) updateFields["sellerProfile.storeName"] = String(storeName).trim();
         if (storeDescription !== undefined) updateFields["sellerProfile.storeDescription"] = String(storeDescription).trim();
         if (portfolioUrl !== undefined) updateFields["sellerProfile.portfolioUrl"] = String(portfolioUrl).trim();
@@ -74,7 +88,7 @@ export function createUserRoutes({ verifyToken, verifySeller, verifyAdmin }) {
       await db.collection(col).updateOne(query, { $set: updateFields });
 
       // Keep seller display name & avatar synced on their products
-      if (req.user.role === "seller" && (updateFields.name || updateFields.image)) {
+      if (effectiveRole === "seller" && (updateFields.name || updateFields.image)) {
         const productSync = {};
         if (updateFields.name) productSync.sellerName = updateFields.name;
         if (updateFields.image) productSync.sellerImage = updateFields.image;
@@ -123,37 +137,12 @@ export function createUserRoutes({ verifyToken, verifySeller, verifyAdmin }) {
     }
   });
 
-  // Buyer: Apply to Become a Seller (includes phone & storeLogo)
-  router.post("/become-seller", verifyToken, async (req, res, next) => {
-    try {
-      const db = getDB();
-      const { storeName, storeDescription, portfolioUrl, phone, storeLogo } = req.body;
-      if (!storeName || !storeDescription) {
-        return res.status(400).json({ success: false, message: "Store name and description are required." });
-      }
-      const { col, query } = await findUserCollection(db, req.user.id);
-      const setData = {
-        sellerApplication: {
-          storeName: String(storeName).trim(),
-          storeDescription: String(storeDescription).trim(),
-          portfolioUrl: String(portfolioUrl || "").trim(),
-          phone: String(phone || "").trim(),
-          storeLogo: String(storeLogo || "").trim(),
-          status: "pending",
-          appliedAt: new Date(),
-        },
-        "sellerProfile.storeName": String(storeName).trim(),
-        "sellerProfile.storeDescription": String(storeDescription).trim(),
-        "sellerProfile.portfolioUrl": String(portfolioUrl || "").trim(),
-        "sellerProfile.storeLogo": String(storeLogo || "").trim(),
-      };
-      if (phone) setData.phone = String(phone).trim();
-
-      await db.collection(col).updateOne(query, { $set: setData });
-      res.json({ success: true, message: "Seller application submitted successfully." });
-    } catch (err) {
-      next(err);
-    }
+  // Role Lock: Self-service buyer-to-seller upgrade is permanently disabled
+  router.post("/become-seller", verifyToken, async (_req, res) => {
+    return res.status(403).json({
+      success: false,
+      message: "Account role is locked. Create a separate seller account to sell.",
+    });
   });
 
   // Optional 4: Seller Verification Request
@@ -192,50 +181,41 @@ export function createUserRoutes({ verifyToken, verifySeller, verifyAdmin }) {
     }
   });
 
-  // Admin: Change Role or Block/Unblock
+  // Admin: Block/Unblock only (role changes blocked to enforce role lock)
   router.patch("/admin/:id", verifyAdmin, async (req, res, next) => {
     try {
       const db = getDB();
       const { role, status } = req.body;
+      if (role !== undefined) {
+        return res.status(403).json({ success: false, message: "Account roles are locked after creation." });
+      }
       const { col, query } = await findUserCollection(db, req.params.id);
       const target = await db.collection(col).findOne(query);
       if (!target) return res.status(404).json({ success: false, message: "User not found." });
 
-      if (target.role === "admin" && ((role && role !== "admin") || status === "blocked")) {
+      if (target.role === "admin" && status === "blocked") {
         const adminCount = await db.collection(col).countDocuments({ role: "admin", status: { $ne: "blocked" } });
         if (adminCount <= 1) {
-          return res.status(400).json({ success: false, message: "Cannot demote or block the only active Admin." });
+          return res.status(400).json({ success: false, message: "Cannot block the only active Admin." });
         }
       }
 
       const update = {};
-      if (["admin", "seller", "buyer"].includes(role)) update.role = role;
       if (["active", "blocked"].includes(status)) update.status = status;
 
       await db.collection(col).updateOne(query, { $set: update });
-      res.json({ success: true, message: "User updated." });
+      res.json({ success: true, message: "User status updated." });
     } catch (err) {
       next(err);
     }
   });
 
-  // Admin: Review Seller Applications
-  router.patch("/admin/seller-application/:id", verifyAdmin, async (req, res, next) => {
-    try {
-      const db = getDB();
-      const { action } = req.body;
-      if (!["approved", "rejected"].includes(action)) {
-        return res.status(400).json({ success: false, message: "Action must be approved or rejected." });
-      }
-      const { col, query } = await findUserCollection(db, req.params.id);
-      const update = { "sellerApplication.status": action, "sellerApplication.reviewedAt": new Date() };
-      if (action === "approved") update.role = "seller";
-
-      await db.collection(col).updateOne(query, { $set: update });
-      res.json({ success: true, message: `Seller application ${action}.` });
-    } catch (err) {
-      next(err);
-    }
+  // Admin: Seller application role switching disabled (role lock)
+  router.patch("/admin/seller-application/:id", verifyAdmin, async (_req, res) => {
+    return res.status(403).json({
+      success: false,
+      message: "Role switching is disabled. Accounts stay locked to their registration role.",
+    });
   });
 
   // Admin: Approve/Reject Seller Verification Badge
