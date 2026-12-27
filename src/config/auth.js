@@ -24,6 +24,7 @@ export function createAuth(db) {
       accountLinking: {
         enabled: true,
         trustedProviders: ["google"],
+        allowDifferentEmails: false,
       },
     },
     socialProviders:
@@ -38,10 +39,25 @@ export function createAuth(db) {
     user: {
       additionalFields: {
         role: { type: "string", defaultValue: "buyer", input: false },
+        roleLocked: { type: "boolean", defaultValue: false, input: false },
         status: { type: "string", defaultValue: "active", input: false },
         phone: { type: "string", defaultValue: "" },
         bio: { type: "string", defaultValue: "" },
         isVerifiedSeller: { type: "boolean", defaultValue: false, input: false },
+      },
+    },
+    databaseHooks: {
+      user: {
+        create: {
+          before: async (user) => ({
+            data: {
+              ...user,
+              role: ["buyer", "seller"].includes(user.role) ? user.role : "buyer",
+              roleLocked: Boolean(user.roleLocked),
+              status: "active",
+            },
+          }),
+        },
       },
     },
     advanced: {
